@@ -25,22 +25,10 @@ parallel computing, and CUDA kernel optimization.
 ```text
 00_cuda_basics/
     hello_cuda/
+    ...
 ```
 
-## Hardware
+## Test Hardware
 
-- GPU: NVIDIA RTX 3050
+- GPU: NVIDIA RTX
 - OS: Windows 11
-
-## Progress
-
-- [x] Repository initialization
-- [ ] Hello World CUDA
-- [ ] Vector Addition
-- [ ] Vector Dot Product
-- [ ] Parallel Reduction
-- [ ] Matrix Multiplication
-
----
-
-Learning GPU programming one kernel at a time.
