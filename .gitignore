@@ -1,0 +1,27 @@
+# Build directories
+build/
+cmake-build-*/
+
+# Compiled binaries
+*.exe
+*.obj
+*.o
+*.lib
+*.dll
+*.pdb
+
+# CUDA generated files
+*.cubin
+*.fatbin
+*.ptx
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db
+/.vs
+/.bashrc
+/.bash_profile
