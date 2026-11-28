@@ -70,7 +70,7 @@ void vectorConv2dCPU(
 
 int main()
 {
-	const int N = 5;
+	const int N = 2048;
 	const int outputSize = N - FILTER_SIZE + 1;
 
 	std::vector<float> h_A(N * N);
