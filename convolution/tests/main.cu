@@ -15,6 +15,7 @@ struct TestCase {
     const char* name;
     Conv2DConfig config;
     bool has_bias;
+    bool expect_tiled;
 };
 
 std::vector<float> MakeRandomValues(std::size_t count, unsigned int seed) {
@@ -32,7 +33,9 @@ std::vector<float> RunGpu(
     const std::vector<float>& weights,
     const std::vector<float>* bias,
     const Conv2DConfig& config,
-    const Conv2DOutputShape& output_shape) {
+    const Conv2DOutputShape& output_shape,
+    bool use_tiled_dispatch,
+    bool& used_tiled_kernel) {
     DeviceBuffer<float> device_input(input.size());
     DeviceBuffer<float> device_weights(weights.size());
     DeviceBuffer<float> device_bias(bias == nullptr ? 0 : bias->size());
@@ -64,13 +67,22 @@ std::vector<float> RunGpu(
 
     const float* device_bias_pointer =
         bias == nullptr ? nullptr : device_bias.get();
-    const cudaError_t launch_status = LaunchConv2DDirect(
-        device_input.get(),
-        device_weights.get(),
-        device_bias_pointer,
-        device_output.get(),
-        config,
-        output_shape);
+    const cudaError_t launch_status = use_tiled_dispatch
+        ? LaunchConv2DTiledOrDirect(
+              device_input.get(),
+              device_weights.get(),
+              device_bias_pointer,
+              device_output.get(),
+              config,
+              output_shape,
+              &used_tiled_kernel)
+        : LaunchConv2DDirect(
+              device_input.get(),
+              device_weights.get(),
+              device_bias_pointer,
+              device_output.get(),
+              config,
+              output_shape);
     CheckCuda(launch_status, "launch test Conv2D kernel");
     CheckCuda(cudaDeviceSynchronize(), "synchronize test Conv2D kernel");
 
@@ -116,23 +128,45 @@ bool RunCase(const TestCase& test_case, unsigned int seed) {
         Conv2DReference(
             input, weights, bias_pointer, test_case.config, output_shape);
 
+    bool dispatch_used_tiled = false;
     const std::vector<float> direct_output =
         RunGpu(
             input,
             weights,
             bias_pointer,
             test_case.config,
-            output_shape);
+            output_shape,
+            false,
+            dispatch_used_tiled);
     const Conv2DComparison direct_comparison =
         CompareConv2D(expected, direct_output);
+    const std::vector<float> dispatched_output =
+        RunGpu(
+            input,
+            weights,
+            bias_pointer,
+            test_case.config,
+            output_shape,
+            true,
+            dispatch_used_tiled);
+    const Conv2DComparison dispatched_comparison =
+        CompareConv2D(expected, dispatched_output);
+
+    const bool path_matches = dispatch_used_tiled == test_case.expect_tiled;
     std::cout << test_case.name << " [" << output_shape.height << "x"
               << output_shape.width << "]: direct="
               << (direct_comparison.passed ? "PASS" : "FAIL")
+              << ", dispatch="
+              << (dispatched_comparison.passed ? "PASS" : "FAIL")
+              << ", path="
+              << (dispatch_used_tiled ? "shared-memory" : "direct fallback")
               << ", max_abs="
               << std::scientific << std::setprecision(3)
-              << direct_comparison.maximum_absolute_error << "\n";
+              << dispatched_comparison.maximum_absolute_error << "\n";
 
-    return direct_comparison.passed;
+    return direct_comparison.passed &&
+           dispatched_comparison.passed &&
+           path_matches;
 }
 
 }  // namespace
@@ -152,7 +186,7 @@ int main() {
     target.pad_left = 1;
     target.pad_bottom = 1;
     target.pad_right = 1;
-    cases.push_back({"general_3x3", target, true});
+    cases.push_back({"tiled_target_3x3", target, true, true});
 
     Conv2DConfig grouped_dilated;
     grouped_dilated.batch = 1;
@@ -170,7 +204,7 @@ int main() {
     grouped_dilated.groups = 2;
     cases.push_back(
         {"grouped_stride_dilation_asymmetric_padding",
-         grouped_dilated, true});
+         grouped_dilated, true, false});
 
     Conv2DConfig no_bias;
     no_bias.batch = 2;
@@ -180,7 +214,7 @@ int main() {
     no_bias.output_channels = 5;
     no_bias.kernel_height = 3;
     no_bias.kernel_width = 3;
-    cases.push_back({"no_bias_default_padding", no_bias, false});
+    cases.push_back({"no_bias_default_padding", no_bias, false, false});
 
     Conv2DConfig depthwise;
     depthwise.batch = 1;
@@ -195,7 +229,7 @@ int main() {
     depthwise.pad_bottom = 1;
     depthwise.pad_right = 1;
     depthwise.groups = 4;
-    cases.push_back({"depthwise_grouped", depthwise, true});
+    cases.push_back({"depthwise_grouped", depthwise, true, false});
 
     Conv2DConfig stride_two;
     stride_two.batch = 1;
@@ -211,7 +245,7 @@ int main() {
     stride_two.pad_left = 1;
     stride_two.pad_bottom = 1;
     stride_two.pad_right = 1;
-    cases.push_back({"stride_two", stride_two, true});
+    cases.push_back({"stride_two", stride_two, true, false});
 
     Conv2DConfig pointwise;
     pointwise.batch = 1;
@@ -219,7 +253,7 @@ int main() {
     pointwise.input_height = 13;
     pointwise.input_width = 11;
     pointwise.output_channels = 32;
-    cases.push_back({"pointwise_1x1", pointwise, true});
+    cases.push_back({"pointwise_1x1", pointwise, true, false});
 
     Conv2DConfig over_channel_limit;
     over_channel_limit.batch = 1;
@@ -235,7 +269,7 @@ int main() {
     over_channel_limit.pad_right = 1;
     cases.push_back(
         {"over_tiled_channel_limit_fallback",
-         over_channel_limit, true});
+         over_channel_limit, true, false});
 
     try {
         bool all_passed = true;

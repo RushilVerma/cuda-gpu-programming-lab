@@ -25,7 +25,7 @@ std::vector<float> MakeRandomValues(std::size_t count, unsigned int seed) {
 
 }  // namespace
 
-int RunConv2DExample() {
+int RunConv2DExample(bool use_tiled_kernel) {
     try {
         Conv2DConfig config;
         config.batch = 1;
@@ -86,13 +86,23 @@ int RunConv2DExample() {
                 cudaMemcpyHostToDevice),
             "copy bias to device");
 
-        const cudaError_t launch_status = LaunchConv2DDirect(
-            device_input.get(),
-            device_weights.get(),
-            device_bias.get(),
-            device_output.get(),
-            config,
-            output_shape);
+        bool used_tiled_kernel = false;
+        const cudaError_t launch_status = use_tiled_kernel
+            ? LaunchConv2DTiledOrDirect(
+                  device_input.get(),
+                  device_weights.get(),
+                  device_bias.get(),
+                  device_output.get(),
+                  config,
+                  output_shape,
+                  &used_tiled_kernel)
+            : LaunchConv2DDirect(
+                  device_input.get(),
+                  device_weights.get(),
+                  device_bias.get(),
+                  device_output.get(),
+                  config,
+                  output_shape);
         CheckCuda(launch_status, "launch Conv2D kernel");
         CheckCuda(cudaDeviceSynchronize(), "synchronize Conv2D kernel");
         CheckCuda(
@@ -109,7 +119,13 @@ int RunConv2DExample() {
                      "groups=1, padding=1\n";
         std::cout << "Output: [1, 8, " << output_shape.height << ", "
                   << output_shape.width << "]\n";
-        std::cout << "Kernel: direct\n";
+        std::cout << "Kernel: "
+                  << (use_tiled_kernel
+                          ? (used_tiled_kernel
+                                 ? "shared-memory 8x8 tile"
+                                 : "direct fallback")
+                          : "direct")
+                  << "\n";
         std::cout << std::scientific << std::setprecision(6)
                   << "Maximum absolute error: "
                   << comparison.maximum_absolute_error << "\n"
