@@ -15,7 +15,10 @@ set(CMAKE_CUDA_ARCHITECTURES 86)
 
 find_package(CUDAToolkit REQUIRED)
 
+include(CTest)
+
 add_subdirectory(00_cuda_basics/hello_cuda)
 add_subdirectory(00_cuda_basics/vector_add)
 add_subdirectory(00_cuda_basics/vector_conv)
 add_subdirectory(00_cuda_basics/vector_conv_2d)
+add_subdirectory(convolution)
