@@ -1,3 +1,7 @@
+# Downloaded model files are too big for git (see models/README.md)
+models/*
+!models/README.md
+
 # Build directories
 build/
 cmake-build-*/
