@@ -23,6 +23,7 @@ neural network models to compare them with ONNX Runtime.
     vector_conv/         1D convolution
     vector_conv_2d/      2D convolution with a 2x2 filter, checked against the CPU
     vector_conv_warp/    faster version: warp-aligned blocks, constant memory, FMA
+    vec_reduce/          sum reduction with shared memory, checked against the CPU
 inference/               runs a kernel inside an ONNX model through ONNX Runtime
 models/                  one folder per model (model files are not in git)
 ```
@@ -38,8 +39,26 @@ cmake --build build --config Release
 .\build\00_cuda_basics\vector_conv_warp\Release\vector_conv_warp.exe
 ```
 
+To build and run one program, give its name as the target. In Git Bash, use
+forward slashes in the path:
+
+```bash
+cmake --build build --config Release --target vec_reduce
+./build/00_cuda_basics/vec_reduce/Release/vec_reduce.exe
+```
+
+If you move or rename the repository folder, delete `build/` first. CMake
+remembers the old path and refuses to run.
+
 The build targets RTX 30-series GPUs. For another GPU, change
 `CMAKE_CUDA_ARCHITECTURES` in `CMakeLists.txt`.
+
+## Practice Kernels
+
+- **vec_reduce** adds up a vector with a shared-memory tree reduction: each
+  block halves its work every round and writes one partial sum, and the host adds
+  the partial sums. Nine test cases compare every block with the CPU, and for
+  small inputs print the halving steps.
 
 ## Running a Kernel Inside a Model
 
