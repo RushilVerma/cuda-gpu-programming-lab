@@ -23,6 +23,7 @@ neural network models to compare them with ONNX Runtime.
     vector_conv/         1D convolution
     vector_conv_2d/      2D convolution with a 2x2 filter, checked against the CPU
     vector_conv_warp/    faster version: warp-aligned blocks, constant memory, FMA
+    conv1x1_const/       multi-channel 1x1 convolution with the weights in constant memory
     vec_reduce/          sum and mean reduction with shared memory, checked against the CPU
 inference/               runs a kernel inside an ONNX model through ONNX Runtime
 models/                  one folder per model (model files are not in git)
@@ -53,8 +54,13 @@ remembers the old path and refuses to run.
 The build targets RTX 30-series GPUs. For another GPU, change
 `CMAKE_CUDA_ARCHITECTURES` in `CMakeLists.txt`.
 
-## Practice Kernels
+## More Kernels
 
+- **conv1x1_const** compares three versions of a 1x1 convolution (64 to 80
+  channels, 73x73, batch 8): weights in global memory, weights in constant
+  memory, and constant memory with 8 output channels per thread. All three match
+  the CPU. Constant memory was 1.2x faster than global memory; the 8-channel
+  version was slower, and has not been profiled yet.
 - **vec_reduce** adds up a vector with a shared-memory tree reduction: each
   block halves its work every round and writes one partial sum, and the host adds
   the partial sums. The same kernel also computes means: a block reduces one
