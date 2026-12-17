@@ -5,6 +5,7 @@ when models/ holds only one model.
 
   python -I inference/run_model.py MODEL
   python -I inference/run_model.py MODEL --my-kernel
+  python -I inference/run_model.py MODEL --my-reduce-mean
   python -I inference/run_model.py MODEL --image photo.jpg
 """
 import argparse
@@ -16,12 +17,14 @@ from pathlib import Path
 import numpy as np
 import onnx
 import onnxruntime as ort
+from onnx import numpy_helper
 from PIL import Image
 
 REPO = Path(__file__).resolve().parent.parent
 MODELS = REPO / "models"
 MY_LIBRARY = REPO / "inference" / "build" / "Release" / "my_kernel_op.dll"
 MY_SUFFIX = "_my_kernel"  # added to the file name of the modified copy of a model
+REDUCE_SUFFIX = "_my_reduce_mean"
 
 
 def find_model(name):
@@ -50,7 +53,10 @@ def find_model(name):
         if files:
             return (path / files[0]["filename"]).resolve()
 
-    found = [f for f in path.rglob("*.onnx") if not f.stem.endswith(MY_SUFFIX)]
+    found = [
+        f for f in path.rglob("*.onnx")
+        if not f.stem.endswith((MY_SUFFIX, REDUCE_SUFFIX))
+    ]
     if len(found) != 1:
         sys.exit(f"{path} has {len(found)} .onnx files. Pass the path of the one to run.")
     return found[0].resolve()
@@ -164,6 +170,56 @@ def hand_one_layer_to_my_kernel(model_path):
     return copy
 
 
+def hand_global_average_pool_to_my_kernel(model_path):
+    """Save a copy of the model in which every global average pool runs as MyLab.MyReduceMean.
+
+    A global average pool is a ReduceMean over the height and width axes (2 and 3).
+    My reduce kernel computes exactly that: one mean per channel.
+    """
+    model = onnx.load(model_path, load_external_data=False)
+    constants = {t.name: t for t in model.graph.initializer}
+
+    def averages_height_and_width(node):
+        if node.op_type != "ReduceMean":
+            return False
+        attrs = {a.name: onnx.helper.get_attribute_value(a) for a in node.attribute}
+        if attrs.get("noop_with_empty_axes", 0):
+            return False
+        if len(node.input) == 2:  # newer models: the axes are a second input
+            if node.input[1] not in constants:
+                return False
+            axes = numpy_helper.to_array(constants[node.input[1]]).tolist()
+        else:  # older models: the axes are an attribute
+            axes = attrs.get("axes")
+        if axes is None:
+            return False
+        return sorted(a + 4 if a < 0 else a for a in axes) == [2, 3]
+
+    layers = [node for node in model.graph.node if averages_height_and_width(node)]
+    if not layers:
+        sys.exit(
+            "\nMy reduce kernel can't do any layer of this model. "
+            "It needs a ReduceMean over height and width (a global average pool)."
+        )
+
+    for layer in layers:
+        attrs = {a.name: onnx.helper.get_attribute_value(a) for a in layer.attribute}
+        keepdims = attrs.get("keepdims", 1)
+        print(f"\nLayer given to my reduce kernel: {layer.name or layer.output[0]} "
+              f"(mean over height and width, keepdims={keepdims})")
+        layer.op_type = "MyReduceMean"
+        layer.domain = "MyLab"
+        del layer.attribute[:]
+        layer.attribute.append(onnx.helper.make_attribute("keepdims", keepdims))
+        del layer.input[1:]  # the axes are fixed: height and width
+
+    if not any(o.domain == "MyLab" for o in model.opset_import):
+        model.opset_import.append(onnx.helper.make_opsetid("MyLab", 1))
+    copy = model_path.with_name(model_path.stem + REDUCE_SUFFIX + ".onnx")
+    onnx.save_model(model, copy)
+    return copy
+
+
 def run(session, feed):
     """Return the model's outputs and the average time of 10 runs in ms."""
     session.run(None, feed)  # warm-up, not timed
@@ -194,7 +250,12 @@ def main():
     parser.add_argument("model", nargs="?", help="folder in models/, or a .onnx file")
     parser.add_argument("--image", type=Path, help="photo to use instead of random input")
     parser.add_argument(
-        "--my-kernel", action="store_true", help="also run with my kernel and compare"
+        "--my-kernel", action="store_true",
+        help="also run with my 1x1 convolution kernel and compare",
+    )
+    parser.add_argument(
+        "--my-reduce-mean", action="store_true",
+        help="also run with my reduce kernel doing the global average pool, and compare",
     )
     args = parser.parse_args()
 
@@ -202,7 +263,13 @@ def main():
     for path in (model_path, args.image):
         if path and not path.is_file():
             sys.exit(f"Missing file: {path}")
-    if args.my_kernel and not MY_LIBRARY.is_file():
+    # (title, function that saves a copy of the model with my kernel in it)
+    variants = []
+    if args.my_kernel:
+        variants.append(("With my kernel (1x1 convolution)", hand_one_layer_to_my_kernel))
+    if args.my_reduce_mean:
+        variants.append(("With my kernel (reduce mean)", hand_global_average_pool_to_my_kernel))
+    if variants and not MY_LIBRARY.is_file():
         sys.exit(f"Missing {MY_LIBRARY}. Build it first, see inference/README.md.")
 
     ort.preload_dlls(directory="")  # load the CUDA libraries installed by pip
@@ -214,20 +281,18 @@ def main():
 
     original, original_ms = run(session, feed)
     show("Model as is", original, original_ms, labels)
-    if not args.my_kernel:
-        return
+    for title, make_copy in variants:
+        copy = make_copy(model_path)
+        mine, mine_ms = run(open_session(copy, MY_LIBRARY), feed)
+        show(title, mine, mine_ms, labels)
 
-    copy = hand_one_layer_to_my_kernel(model_path)
-    mine, mine_ms = run(open_session(copy, MY_LIBRARY), feed)
-    show("With my kernel", mine, mine_ms, labels)
-
-    difference = max(float(np.abs(a - b).max()) for a, b in zip(mine, original))
-    print(f"\nLargest difference between the two outputs: {difference:.2e}")
-    # Float rounding alone causes small differences: Inception v3's scores move by
-    # about 5e-3 between a GPU run and a CPU run.
-    if not all(np.allclose(a, b, atol=1e-2, rtol=1e-3) for a, b in zip(mine, original)):
-        sys.exit("MISMATCH: my kernel's result differs from the original.")
-    print("MATCH")
+        difference = max(float(np.abs(a - b).max()) for a, b in zip(mine, original))
+        print(f"\nLargest difference between the two outputs: {difference:.2e}")
+        # Float rounding alone causes small differences: Inception v3's scores move by
+        # about 5e-3 between a GPU run and a CPU run.
+        if not all(np.allclose(a, b, atol=1e-2, rtol=1e-3) for a, b in zip(mine, original)):
+            sys.exit("MISMATCH: my kernel's result differs from the original.")
+        print("MATCH")
 
 
 if __name__ == "__main__":

@@ -18,6 +18,14 @@
 //   round 3:  [total ...]                      thread 0 adds
 //
 // Every block ends with ONE partial sum. The host adds the partial sums.
+//
+// Reduce mean
+// -----------
+// The same kernel also computes means. A block can reduce a "segment" of any
+// length (one image channel, say) and multiply its sum by a scale factor:
+// scale = 1 gives a sum, scale = 1 / segmentLength gives the mean. That is
+// exactly a global average pool, e.g. ResNet50's last feature map of
+// 2048 channels x 7x7 pixels becomes 2048 means of 49 values each.
 
 #include <iostream>
 #include <vector>
@@ -49,21 +57,31 @@
 // in      : N input floats in global memory
 // partial : one output float per block (partial[blockIdx.x])
 // N       : number of input elements
+// segLen  : elements reduced by one block: block b reduces
+//           in[b * segLen .. b * segLen + segLen), clipped to N.
+//           segLen == blockDim.x is the plain "one chunk per block" sum.
+// scale   : every result is multiplied by this: 1.0f for a sum,
+//           1.0f / segLen for a mean.
 //
 // The launch gives you `blockDim.x` threads per block and
 // blockDim.x * sizeof(float) bytes of dynamic shared memory (`sdata`).
 //
-__global__ void reduceSum(const float* in, float* partial, int N)
-{
+__global__ void reduceSum(
+    const float* in, float* partial, int N, int segLen, float scale
+) {
     extern __shared__ float sdata[];
 
-	int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const int start = blockIdx.x * segLen;
+    const int end = min(start + segLen, N);
 
-    if(tid < N) {
-        sdata[threadIdx.x] = in[tid];
-    } else {
-        sdata[threadIdx.x] = 0.0f;
+    // Each thread first adds up its share of the segment (a strided loop), so
+    // a segment can be longer or shorter than the block. A thread with
+    // nothing to add keeps 0, which does not change the sum.
+    float sum = 0.0f;
+    for (int i = start + threadIdx.x; i < end; i += blockDim.x) {
+        sum += in[i];
     }
+    sdata[threadIdx.x] = sum;
 
     __syncthreads();
 
@@ -76,23 +94,27 @@ __global__ void reduceSum(const float* in, float* partial, int N)
     }
 
     if (threadIdx.x == 0)
-        partial[blockIdx.x] = sdata[0];
+        partial[blockIdx.x] = sdata[0] * scale;
 }
 
 // --------------------------------------------------
 // CPU reference implementation
 // --------------------------------------------------
 
-// C[b] = sum of block b's chunk of A: what each GPU block should produce.
+// C[b] = scale * sum of segment b of A: what each GPU block should produce.
 static void reduceSumCPU(
     const std::vector<float>& A,
     std::vector<float>& C,
-    int threadsPerBlock
+    int segLen,
+    float scale
 ) {
     std::fill(C.begin(), C.end(), 0.0f);
 
     for (size_t i = 0; i < A.size(); i++)
-        C[i / threadsPerBlock] += A[i];
+        C[i / segLen] += A[i];
+
+    for (float& c : C)
+        c *= scale;
 }
 
 // --------------------------------------------------
@@ -117,6 +139,8 @@ struct TestCase {
     int threadsPerBlock;   // power of two
     Pattern pattern;
     bool trace;            // print per-block detail
+    int segLen = 0;        // elements per block; 0 means threadsPerBlock
+    bool mean = false;     // false: sum, true: mean of each segment
 };
 
 static float makeValue(Pattern pattern, int i, int N)
@@ -161,12 +185,12 @@ static void printTree(const std::vector<float>& A, int block, int threads)
 // Launches the kernel once untimed (the first launch pays startup costs that
 // would make the timing look too slow), then once more under cudaEvent timing.
 static cudaError_t launchTimed(
-    const float* d_A, float* d_C, int N, int threads, float& ms
+    const float* d_A, float* d_C, int N,
+    int threads, int blocks, int segLen, float scale, float& ms
 ) {
-    const int blocks = (N + threads - 1) / threads;
     const size_t sharedBytes = threads * sizeof(float);   // 3rd launch arg
 
-    reduceSum<<<blocks, threads, sharedBytes>>>(d_A, d_C, N);
+    reduceSum<<<blocks, threads, sharedBytes>>>(d_A, d_C, N, segLen, scale);
     CUDA_TRY(cudaGetLastError());
     CUDA_TRY(cudaDeviceSynchronize());
 
@@ -175,7 +199,7 @@ static cudaError_t launchTimed(
     CUDA_TRY(cudaEventCreate(&stop));
 
     CUDA_TRY(cudaEventRecord(start));
-    reduceSum<<<blocks, threads, sharedBytes>>>(d_A, d_C, N);
+    reduceSum<<<blocks, threads, sharedBytes>>>(d_A, d_C, N, segLen, scale);
     CUDA_TRY(cudaEventRecord(stop));
     CUDA_TRY(cudaEventSynchronize(stop));
     CUDA_TRY(cudaGetLastError());
@@ -192,7 +216,9 @@ static int runTestCase(const TestCase& tc, int number)
 {
     const int N = tc.N;
     const int threads = tc.threadsPerBlock;
-    const int blocks = (N + threads - 1) / threads;
+    const int segLen = tc.segLen ? tc.segLen : threads;
+    const float scale = tc.mean ? 1.0f / segLen : 1.0f;
+    const int blocks = (N + segLen - 1) / segLen;
 
     std::vector<float> h_A(N);
     std::vector<float> h_C_CPU(blocks);
@@ -202,7 +228,7 @@ static int runTestCase(const TestCase& tc, int number)
     for (int i = 0; i < N; i++)
         h_A[i] = makeValue(tc.pattern, i, N);
 
-    reduceSumCPU(h_A, h_C_CPU, threads);
+    reduceSumCPU(h_A, h_C_CPU, segLen, scale);
 
     // --------------------------------------------------
     // GPU memory allocation
@@ -224,7 +250,8 @@ static int runTestCase(const TestCase& tc, int number)
     // --------------------------------------------------
 
     float gpuMilliseconds = 0.0f;
-    CUDA_CHECK(launchTimed(d_A, d_C, N, threads, gpuMilliseconds));
+    CUDA_CHECK(launchTimed(d_A, d_C, N, threads, blocks, segLen, scale,
+        gpuMilliseconds));
 
     CUDA_CHECK(cudaMemcpy(h_C_GPU.data(), d_C, blocks * sizeof(float),
         cudaMemcpyDeviceToHost));
@@ -279,10 +306,12 @@ static int runTestCase(const TestCase& tc, int number)
               << tc.name << " ##########\n";
 
     std::cout << "\n========== CONFIGURATION ==========\n";
+    std::cout << "Operation        : " << (tc.mean ? "mean" : "sum") << '\n';
     std::cout << "Input size       : " << N << '\n';
+    std::cout << "Elements per block: " << segLen << '\n';
     std::cout << "Threads per block: " << threads << '\n';
     std::cout << "Blocks           : " << blocks
-              << (N % threads ? "  (last block partly empty)" : "") << '\n';
+              << (N % segLen ? "  (last block partly empty)" : "") << '\n';
 
     // One launch on a tiny input only measures launch overhead, so only
     // print the time for the larger cases.
@@ -296,8 +325,8 @@ static int runTestCase(const TestCase& tc, int number)
     }
 
     std::cout << "\n========== VALIDATION ==========\n";
-    std::cout << "CPU sum          : " << cpuTotal << '\n';
-    std::cout << "GPU sum          : " << gpuTotal << '\n';
+    std::cout << "CPU total        : " << cpuTotal << '\n';
+    std::cout << "GPU total        : " << gpuTotal << '\n';
     std::cout << "Total blocks     : " << blocks << '\n';
     std::cout << "Mismatches       : " << mismatchCount << '\n';
     std::cout << "Maximum error    : " << maxAbsoluteError << '\n';
@@ -310,9 +339,10 @@ static int runTestCase(const TestCase& tc, int number)
         std::cout << "\n========== BLOCK DETAIL ==========\n";
 
         for (int b = 0; b < blocks; b++) {
-            const bool ok = (h_C_GPU[b] == h_C_CPU[b]);
+            const bool ok = std::abs(h_C_GPU[b] - h_C_CPU[b]) <=
+                absoluteTolerance + relativeTolerance * std::abs(h_C_CPU[b]);
 
-            std::cout << std::setprecision(0)
+            std::cout << std::setprecision(tc.mean ? 4 : 0)
                       << "block " << b << ": expected " << h_C_CPU[b]
                       << ", GPU wrote " << h_C_GPU[b]
                       << (ok ? "  ok" : "  <-- WRONG") << '\n'
@@ -342,6 +372,16 @@ int main()
         { "all ones, exact block multiple",      1 << 16, 256, ONES,      false },
         { "1M elements, digits 0..9",            1 << 20, 256, DIGITS,    false },
         { "1M + 1 elements",                     (1 << 20) + 1, 256, DIGITS, false },
+
+        // Segments longer than the block: each thread adds several elements.
+        { "sum, 3 segments of 1000, 128 threads", 3000, 128, COUNT_UP,  false, 1000 },
+
+        // Reduce mean (scale = 1 / segment length)
+        { "mean, 4 channels of 7x7",             4 * 49,  64, COUNT_UP,  true,  49, true },
+        { "mean, 3 segments of 1000, 128 threads", 3000,  128, COUNT_UP, true, 1000, true },
+        { "mean of all ones is 1",           2048 * 49, 64, ONES,    false, 49, true },
+        { "mean, ResNet50 pool: 2048 x 7x7",     2048 * 49, 64, DIGITS,  false, 49, true },
+        { "mean, Inception v3 pool: 2048 x 8x8", 2048 * 64, 64, DIGITS,  false, 64, true },
     };
 
     int failed = 0;
@@ -360,6 +400,7 @@ int main()
     //  1. (done) Time it with cudaEvent_t. Next: average over many runs.
     //  2. Add the partial sums on the GPU too, instead of on the CPU
     //     (a second kernel launch, or atomicAdd).
+    //     (The mean cases already finish on the GPU: one block per channel.)
     //  3. Let each thread load TWO elements before the tree starts.
     //  4. Replace the last 32 threads' loop with __shfl_down_sync
     //     (warp shuffle), which needs no shared memory or __syncthreads.

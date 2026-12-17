@@ -23,7 +23,7 @@ neural network models to compare them with ONNX Runtime.
     vector_conv/         1D convolution
     vector_conv_2d/      2D convolution with a 2x2 filter, checked against the CPU
     vector_conv_warp/    faster version: warp-aligned blocks, constant memory, FMA
-    vec_reduce/          sum reduction with shared memory, checked against the CPU
+    vec_reduce/          sum and mean reduction with shared memory, checked against the CPU
 inference/               runs a kernel inside an ONNX model through ONNX Runtime
 models/                  one folder per model (model files are not in git)
 ```
@@ -57,8 +57,10 @@ The build targets RTX 30-series GPUs. For another GPU, change
 
 - **vec_reduce** adds up a vector with a shared-memory tree reduction: each
   block halves its work every round and writes one partial sum, and the host adds
-  the partial sums. Nine test cases compare every block with the CPU, and for
-  small inputs print the halving steps.
+  the partial sums. The same kernel also computes means: a block reduces one
+  segment (one image channel) and scales the sum by 1 / segment length. Fifteen
+  test cases compare every block with the CPU, and for small inputs print the
+  halving steps.
 
 ## Running a Kernel Inside a Model
 
@@ -68,6 +70,11 @@ model, and a script checks that the output still matches.
 1. Add a model to `models/`: [models/README.md](models/README.md)
 2. Build once, then run any model by its folder name:
    [inference/README.md](inference/README.md)
+
+The `vec_reduce` kernel can take over the global average pool (the ReduceMean
+at the end of both models). Run
+`python -I inference/run_model.py MODEL --my-reduce-mean`; see
+[inference/README.md](inference/README.md).
 
 ## Model Run Times with the Custom Kernel
 
@@ -79,6 +86,16 @@ model, and a script checks that the output still matches.
 Time per image on the hardware below, using a dog photo. The output matched
 ONNX Runtime's for both models. The custom kernel is slower because it handles
 one channel per launch.
+
+Global average pool (ReduceMean) on the `vec_reduce` kernel, same hardware and
+random input:
+
+| Model | ONNX Runtime only | Pool on the custom kernel | Largest output difference |
+|---|---|---|---|
+| Inception v3 | about 10 ms | about 10 ms | 0 |
+| ResNet50 | 6 to 7 ms | 7 to 9 ms | 1e-6 |
+
+The outputs match and the speed is the same within noise: the layer is tiny.
 
 ## Tech Stack
 

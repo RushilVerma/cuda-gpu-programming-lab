@@ -21,6 +21,7 @@ find_package(CUDAToolkit REQUIRED)
 add_library(my_kernel_op SHARED
     ort_op.cpp
     conv1x1_adapter.cu
+    reduce_mean_adapter.cu
 )
 target_include_directories(my_kernel_op PRIVATE "${ONNXRUNTIME_INCLUDE_DIR}")
 target_link_libraries(my_kernel_op PRIVATE CUDA::cudart_static)
